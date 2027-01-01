@@ -1,43 +1,38 @@
 package com.desitoon.studio
 
+import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.net.Uri
 import android.os.Bundle
 import android.speech.tts.TextToSpeech
 import android.widget.Toast
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
-import androidx.compose.foundation.Canvas
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
-import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.geometry.CornerRadius
-import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.util.Locale
-import kotlin.math.sin
-
-data class ToonCharacter(
-    val id: Int,
-    val name: String,
-    val x: Float,
-    val y: Float,
-    val shirtColor: Int,
-    val hasShades: Boolean,
-    val expression: String = "Normal"
-)
 
 class MainActivity : ComponentActivity() {
     private var tts: TextToSpeech? = null
@@ -51,12 +46,7 @@ class MainActivity : ComponentActivity() {
         }
         setContent {
             MaterialTheme(colorScheme = darkColorScheme()) {
-                DesiToonApp(
-                    onSpeak = { text, pitch ->
-                        tts?.setPitch(pitch)
-                        tts?.speak(text, TextToSpeech.QUEUE_FLUSH, null, "toon_line")
-                    }
-                )
+                DesiAnimakerApp(tts = tts)
             }
         }
     }
@@ -67,37 +57,47 @@ class MainActivity : ComponentActivity() {
     }
 }
 
+private fun loadBitmap(context: Context, uri: Uri): Bitmap? {
+    return try {
+        context.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it) }
+    } catch (e: Exception) { null }
+}
+
 @Composable
-fun DesiToonApp(onSpeak: (String, Float) -> Unit) {
+fun DesiAnimakerApp(tts: TextToSpeech?) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
+    val prefs = remember { context.getSharedPreferences("animaker_prefs", Context.MODE_PRIVATE) }
 
+    var apiKey by remember { mutableStateOf(prefs.getString("gemini_key", "") ?: "") }
+    var topic by remember { mutableStateOf("Sheru Bhai aur Golu chai tapri par bill ke liye lad rahe hain") }
     var isVertical by remember { mutableStateOf(true) }
-    var bgIndex by remember { mutableIntStateOf(0) }
-    var dialogue by remember { mutableStateOf("Sheru Bhai ka swag alag hai!") }
-    var pitch by remember { mutableFloatStateOf(0.85f) }
-    var isTalking by remember { mutableStateOf(false) }
+    var isGenerating by remember { mutableStateOf(false) }
     var isExporting by remember { mutableStateOf(false) }
-    var animTick by remember { mutableIntStateOf(0) }
-    var selectedCharId by remember { mutableIntStateOf(0) }
 
-    var characters by remember {
+    var bgBitmap by remember { mutableStateOf<Bitmap?>(null) }
+    var char1Bitmap by remember { mutableStateOf<Bitmap?>(null) }
+    var char2Bitmap by remember { mutableStateOf<Bitmap?>(null) }
+
+    var scenes by remember {
         mutableStateOf(
             listOf(
-                ToonCharacter(0, "Sheru", 0.32f, 0.48f, android.graphics.Color.parseColor("#DC2626"), true),
-                ToonCharacter(1, "Golu", 0.68f, 0.50f, android.graphics.Color.parseColor("#2563EB"), false)
+                SceneItem(speaker = 0, expression = "Angry", effect = "Zoom", dialogue = "Oye Golu! Chai ka bill kaun dega?"),
+                SceneItem(speaker = 1, expression = "Shocked", effect = "Shake", dialogue = "Bhai mera batua toh ghar pe reh gaya!"),
+                SceneItem(speaker = 0, expression = "Laugh", effect = "None", dialogue = "Chal phir bartan dhone ke liye ready ho ja!")
             )
         )
     }
 
-    LaunchedEffect(isTalking) {
-        while (isTalking) {
-            animTick++
-            delay(50)
-        }
+    val pickBg = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
+        uri?.let { bgBitmap = loadBitmap(context, it) }
     }
-
-    val bgColors = listOf(Color(0xFF1E293B), Color(0xFF3B2F2F), Color(0xFF0F172A), Color(0xFF00B140))
+    val pickChar1 = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
+        uri?.let { char1Bitmap = loadBitmap(context, it) }
+    }
+    val pickChar2 = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
+        uri?.let { char2Bitmap = loadBitmap(context, it) }
+    }
 
     Column(
         modifier = Modifier
@@ -105,117 +105,134 @@ fun DesiToonApp(onSpeak: (String, Float) -> Unit) {
             .background(Color(0xFF0B0F19))
             .padding(12.dp)
             .verticalScroll(rememberScrollState()),
-        horizontalAlignment = Alignment.CenterHorizontally
+        verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
-        Text("DESI TOON STUDIO", style = MaterialTheme.typography.titleLarge, color = Color(0xFFFACC15))
-        Spacer(Modifier.height(8.dp))
+        Text("DESI ANIMAKER AI (V2)", fontSize = 20.sp, fontWeight = FontWeight.Bold, color = Color(0xFFFACC15))
 
+        // Preview Box
         Box(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(if (isVertical) 340.dp else 210.dp)
-                .background(bgColors[bgIndex % bgColors.size])
-                .pointerInput(selectedCharId) {
-                    detectDragGestures { change, dragAmount ->
-                        change.consume()
-                        characters = characters.map { ch ->
-                            if (ch.id == selectedCharId) {
-                                ch.copy(
-                                    x = (ch.x + dragAmount.x / size.width).coerceIn(0.15f, 0.85f),
-                                    y = (ch.y + dragAmount.y / size.height).coerceIn(0.2f, 0.75f)
-                                )
-                            } else ch
+                .height(210.dp)
+                .clip(RoundedCornerShape(12.dp))
+                .background(Color(0xFF1E293B)),
+            contentAlignment = Alignment.Center
+        ) {
+            bgBitmap?.let {
+                Image(it.asImageBitmap(), contentDescription = "BG", modifier = Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
+            }
+            Row(
+                modifier = Modifier.fillMaxSize().padding(12.dp),
+                horizontalArrangement = Arrangement.SpaceEvenly,
+                verticalAlignment = Alignment.Bottom
+            ) {
+                Box(modifier = Modifier.size(110.dp), contentAlignment = Alignment.Center) {
+                    if (char1Bitmap != null) Image(char1Bitmap!!.asImageBitmap(), "Sheru", modifier = Modifier.fillMaxSize())
+                    else Text("Sheru PNG", color = Color.White)
+                }
+                Box(modifier = Modifier.size(110.dp), contentAlignment = Alignment.Center) {
+                    if (char2Bitmap != null) Image(char2Bitmap!!.asImageBitmap(), "Golu", modifier = Modifier.fillMaxSize())
+                    else Text("Golu PNG", color = Color.White)
+                }
+            }
+        }
+
+        // Asset Pickers
+        Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
+            OutlinedButton(onClick = { pickBg.launch("image/*") }, modifier = Modifier.weight(1f)) { Text("BG", maxLines = 1) }
+            OutlinedButton(onClick = { pickChar1.launch("image/*") }, modifier = Modifier.weight(1f)) { Text("Sheru PNG", maxLines = 1) }
+            OutlinedButton(onClick = { pickChar2.launch("image/*") }, modifier = Modifier.weight(1f)) { Text("Golu PNG", maxLines = 1) }
+        }
+
+        // AI Director Section
+        Card(colors = CardDefaults.cardColors(containerColor = Color(0xFF111827))) {
+            Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("AI Script Director (Optional)", color = Color(0xFF38BDF8), fontWeight = FontWeight.SemiBold)
+                OutlinedTextField(
+                    value = apiKey,
+                    onValueChange = {
+                        apiKey = it
+                        prefs.edit().putString("gemini_key", it).apply()
+                    },
+                    label = { Text("Gemini Free API Key (aistudio.google.com)") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                OutlinedTextField(
+                    value = topic,
+                    onValueChange = { topic = it },
+                    label = { Text("Video Topic / Story Idea") },
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Button(
+                    modifier = Modifier.fillMaxWidth(),
+                    enabled = !isGenerating && apiKey.isNotBlank(),
+                    onClick = {
+                        isGenerating = true
+                        scope.launch {
+                            val res = withContext(Dispatchers.IO) { GeminiDirector.generateScript(apiKey, topic) }
+                            isGenerating = false
+                            res.onSuccess { scenes = it }
+                                .onFailure { Toast.makeText(context, it.message, Toast.LENGTH_LONG).show() }
                         }
                     }
-                }
-        ) {
-            Canvas(modifier = Modifier.fillMaxSize()) {
-                val w = size.width
-                val h = size.height
-                drawRect(Color(0xFF334155), topLeft = Offset(0f, h * 0.72f), size = Size(w, h * 0.28f))
+                ) { Text(if (isGenerating) "AI Script Bana Raha Hai..." else "Generate AI Scenes") }
+            }
+        }
 
-                val mouthOpen = if (isTalking) ((sin(animTick * 0.8) + 1.0).toFloat() * 10f) else 2f
+        // Scenes Editor (Offline Manual Mode bhi)
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween, modifier = Modifier.fillMaxWidth()) {
+            Text("Scenes (${scenes.size})", color = Color.White, fontWeight = FontWeight.Bold)
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                OutlinedButton(onClick = { isVertical = !isVertical }) { Text(if (isVertical) "9:16" else "16:9") }
+                Button(onClick = { scenes = scenes + SceneItem(speaker = scenes.size % 2, dialogue = "Naya dialogue...") }) { Text("+ Scene") }
+            }
+        }
 
-                characters.forEach { ch ->
-                    val cx = ch.x * w
-                    val cy = ch.y * h
-                    val r = w * 0.09f
-
-                    drawRoundRect(
-                        color = Color(ch.shirtColor),
-                        topLeft = Offset(cx - r * 0.9f, cy + r * 0.6f),
-                        size = Size(r * 1.8f, r * 2.0f),
-                        cornerRadius = CornerRadius(18f, 18f)
-                    )
-                    drawCircle(Color(0xFFF1C27D), radius = r, center = Offset(cx, cy))
-                    if (ch.hasShades) {
-                        drawRect(Color.Black, Offset(cx - r * 0.65f, cy - r * 0.2f), Size(r * 0.55f, r * 0.3f))
-                        drawRect(Color.Black, Offset(cx + r * 0.1f, cy - r * 0.2f), Size(r * 0.55f, r * 0.3f))
-                    } else {
-                        drawCircle(Color.White, r * 0.18f, Offset(cx - r * 0.35f, cy - r * 0.1f))
-                        drawCircle(Color.White, r * 0.18f, Offset(cx + r * 0.35f, cy - r * 0.1f))
-                        drawCircle(Color.Black, r * 0.08f, Offset(cx - r * 0.35f, cy - r * 0.1f))
-                        drawCircle(Color.Black, r * 0.08f, Offset(cx + r * 0.35f, cy - r * 0.1f))
+        scenes.forEachIndexed { index, sc ->
+            Card(colors = CardDefaults.cardColors(containerColor = Color(0xFF1E293B))) {
+                Column(modifier = Modifier.padding(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Text("#${index + 1}", color = Color(0xFFFACC15), fontWeight = FontWeight.Bold)
+                        OutlinedButton(onClick = {
+                            scenes = scenes.mapIndexed { i, item -> if (i == index) item.copy(speaker = 1 - item.speaker) else item }
+                        }) { Text(if (sc.speaker == 0) "Sheru" else "Golu") }
+                        OutlinedButton(onClick = {
+                            val nextEff = when (sc.effect) { "None" -> "Zoom"; "Zoom" -> "Shake"; else -> "None" }
+                            scenes = scenes.mapIndexed { i, item -> if (i == index) item.copy(effect = nextEff) else item }
+                        }) { Text(sc.effect) }
+                        if (scenes.size > 1) {
+                            TextButton(onClick = { scenes = scenes.filterIndexed { i, _ -> i != index } }) { Text("Del", color = Color(0xFFF87171)) }
+                        }
                     }
-                    drawOval(
-                        color = Color(0xFF7F1D1D),
-                        topLeft = Offset(cx - r * 0.3f, cy + r * 0.3f),
-                        size = Size(r * 0.6f, 6f + mouthOpen)
+                    OutlinedTextField(
+                        value = sc.dialogue,
+                        onValueChange = { txt ->
+                            scenes = scenes.mapIndexed { i, item -> if (i == index) item.copy(dialogue = txt) else item }
+                        },
+                        modifier = Modifier.fillMaxWidth()
                     )
                 }
             }
         }
 
-        Spacer(Modifier.height(10.dp))
-
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            Button(onClick = { selectedCharId = 0 }) { Text("Move Sheru") }
-            Button(onClick = { selectedCharId = 1 }) { Text("Move Golu") }
-            OutlinedButton(onClick = { bgIndex++ }) { Text("BG") }
-            OutlinedButton(onClick = { isVertical = !isVertical }) { Text(if (isVertical) "9:16" else "16:9") }
-        }
-
-        Spacer(Modifier.height(10.dp))
-
-        OutlinedTextField(
-            value = dialogue,
-            onValueChange = { dialogue = it },
-            label = { Text("Dialogue (Hindi / Marathi)") },
-            modifier = Modifier.fillMaxWidth()
-        )
-
-        Spacer(Modifier.height(6.dp))
-        Text("Voice Pitch: ${String.format("%.2f", pitch)} (Low = Don, High = Funny)", color = Color.LightGray)
-        Slider(value = pitch, onValueChange = { pitch = it }, valueRange = 0.5f..1.8f)
-
-        Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
-            Button(
-                modifier = Modifier.weight(1f),
-                onClick = {
-                    isTalking = true
-                    onSpeak(dialogue, pitch)
-                    scope.launch {
-                        delay(3500)
-                        isTalking = false
+        // Export Button
+        Button(
+            modifier = Modifier.fillMaxWidth().height(52.dp),
+            enabled = !isExporting,
+            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF16A34A)),
+            onClick = {
+                isExporting = true
+                scope.launch {
+                    val result = withContext(Dispatchers.IO) {
+                        VideoExporter.exportMp4(context, tts, isVertical, bgBitmap, char1Bitmap, char2Bitmap, scenes)
                     }
+                    isExporting = false
+                    Toast.makeText(context, "Saved: $result", Toast.LENGTH_LONG).show()
                 }
-            ) { Text("Play + Lip-Sync") }
-
-            Button(
-                modifier = Modifier.weight(1f),
-                enabled = !isExporting,
-                colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF16A34A)),
-                onClick = {
-                    isExporting = true
-                    scope.launch {
-                        val path = withContext(Dispatchers.IO) {
-                            VideoExporter.exportMp4(context, isVertical, bgIndex, characters, dialogue, 5)
-                        }
-                        isExporting = false
-                        Toast.makeText(context, "Saved: $path", Toast.LENGTH_LONG).show()
-                    }
-                }
-            ) { Text(if (isExporting) "Exporting..." else "Export MP4") }
+            }
+        ) {
+            Text(if (isExporting) "Rendering Audio + Video MP4..." else "Export Full Video (MP4)", fontWeight = FontWeight.Bold)
         }
     }
 }

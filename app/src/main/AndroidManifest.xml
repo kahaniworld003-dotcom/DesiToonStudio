@@ -1,6 +1,7 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <uses-permission android:name="android.permission.INTERNET" />
     <application
-        android:label="Desi Toon Studio"
+        android:label="Desi Animaker AI"
         android:theme="@style/Theme.DesiToonStudio">
         <activity
             android:name=".MainActivity"
