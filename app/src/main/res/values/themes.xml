@@ -1,0 +1,3 @@
+<resources>
+    <style name="Theme.DesiToonStudio" parent="android:Theme.Material.NoActionBar" />
+</resources>
