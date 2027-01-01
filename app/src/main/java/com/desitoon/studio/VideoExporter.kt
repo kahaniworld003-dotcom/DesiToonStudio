@@ -22,7 +22,30 @@ object VideoExporter {
 
     private data class WavData(val pcm: ByteArray, val sampleRate: Int, val channels: Int, val durationSec: Float)
 
-    fun exportMp4(
+    fun exportImageToVideo(
+        context: Context,
+        tts: TextToSpeech?,
+        isVertical: Boolean,
+        image: Bitmap,
+        motionEffect: String,
+        voiceText: String,
+        pitch: Float
+    ): String {
+        val scene = SceneItem(speaker = 0, expression = "AI Video", effect = motionEffect, dialogue = voiceText.ifBlank { " " })
+        return encodeMp4(
+            context = context,
+            tts = tts,
+            isVertical = isVertical,
+            scenes = listOf(scene),
+            pitches = listOf(pitch),
+            mode = "IMAGE_VIDEO",
+            bgBitmap = image,
+            char1Bitmap = null,
+            char2Bitmap = null
+        )
+    }
+
+    fun exportTalkingAvatar(
         context: Context,
         tts: TextToSpeech?,
         isVertical: Boolean,
@@ -31,29 +54,51 @@ object VideoExporter {
         char2Bitmap: Bitmap?,
         scenes: List<SceneItem>
     ): String {
-        val activeScenes = scenes.filter { it.dialogue.isNotBlank() }
-        if (activeScenes.isEmpty()) return "No scenes to export"
+        val active = scenes.filter { it.dialogue.isNotBlank() }
+        if (active.isEmpty()) return "No dialogues to export"
+        val pitches = active.map { if (it.speaker == 0) 0.85f else 1.25f }
+        return encodeMp4(
+            context = context,
+            tts = tts,
+            isVertical = isVertical,
+            scenes = active,
+            pitches = pitches,
+            mode = "AVATAR",
+            bgBitmap = bgBitmap,
+            char1Bitmap = char1Bitmap,
+            char2Bitmap = char2Bitmap
+        )
+    }
 
+    private fun encodeMp4(
+        context: Context,
+        tts: TextToSpeech?,
+        isVertical: Boolean,
+        scenes: List<SceneItem>,
+        pitches: List<Float>,
+        mode: String,
+        bgBitmap: Bitmap?,
+        char1Bitmap: Bitmap?,
+        char2Bitmap: Bitmap?
+    ): String {
         val width = if (isVertical) 720 else 1280
         val height = if (isVertical) 1280 else 720
         val fps = 30
 
-        // 1. Synthesize TTS audio per scene
-        val sceneAudios = activeScenes.mapIndexed { idx, sc ->
-            synthesizeSceneWav(context, tts, sc.dialogue, if (sc.speaker == 0) 0.85f else 1.25f, idx)
+        val sceneAudios = scenes.mapIndexed { idx, sc ->
+            if (sc.dialogue.isNotBlank()) synthesizeSceneWav(context, tts, sc.dialogue, pitches[idx], idx) else null
         }
 
         val hasAudio = sceneAudios.any { it != null && it.pcm.isNotEmpty() }
         val targetSampleRate = sceneAudios.firstOrNull { it != null }?.sampleRate ?: 22050
         val targetChannels = sceneAudios.firstOrNull { it != null }?.channels ?: 1
 
-        val tempFile = File(context.cacheDir, "animaker_${System.currentTimeMillis()}.mp4")
+        val tempFile = File(context.cacheDir, "desiai_${System.currentTimeMillis()}.mp4")
         val muxer = MediaMuxer(tempFile.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
 
-        // Video Encoder
         val vFormat = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height).apply {
             setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
-            setInteger(MediaFormat.KEY_BIT_RATE, 3_500_000)
+            setInteger(MediaFormat.KEY_BIT_RATE, 4_000_000)
             setInteger(MediaFormat.KEY_FRAME_RATE, fps)
             setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
         }
@@ -62,7 +107,6 @@ object VideoExporter {
         val surface = vCodec.createInputSurface()
         vCodec.start()
 
-        // Audio Encoder (if TTS audio available)
         var aCodec: MediaCodec? = null
         if (hasAudio) {
             val aFormat = MediaFormat.createAudioFormat(MediaFormat.MIMETYPE_AUDIO_AAC, targetSampleRate, targetChannels).apply {
@@ -89,8 +133,8 @@ object VideoExporter {
             if (!muxerStarted && vTrack >= 0 && (!hasAudio || aTrack >= 0)) {
                 muxer.start()
                 muxerStarted = true
-                pendingVideo.forEach { (bytes, info) -> muxer.writeSampleData(vTrack, ByteBuffer.wrap(bytes), info) }
-                pendingAudio.forEach { (bytes, info) -> muxer.writeSampleData(aTrack, ByteBuffer.wrap(bytes), info) }
+                pendingVideo.forEach { (b, i) -> muxer.writeSampleData(vTrack, ByteBuffer.wrap(b), i) }
+                pendingAudio.forEach { (b, i) -> muxer.writeSampleData(aTrack, ByteBuffer.wrap(b), i) }
                 pendingVideo.clear()
                 pendingAudio.clear()
             }
@@ -154,12 +198,11 @@ object VideoExporter {
             }
         }
 
-        // Feed Audio PCM
         if (hasAudio && aCodec != null) {
             var totalSamples = 0L
             val bytesPerSample = 2 * targetChannels
-            sceneAudios.forEachIndexed { idx, wav ->
-                val pcm = wav?.pcm ?: ByteArray((targetSampleRate * 2.5f).toInt() * bytesPerSample)
+            sceneAudios.forEach { wav ->
+                val pcm = wav?.pcm ?: ByteArray((targetSampleRate * 3.0f).toInt() * bytesPerSample)
                 var offset = 0
                 while (offset < pcm.size) {
                     val inIdx = aCodec.dequeueInputBuffer(10_000)
@@ -183,18 +226,20 @@ object VideoExporter {
             drainAudio(true)
         }
 
-        // Render Video Frames
         val paint = Paint(Paint.ANTI_ALIAS_FLAG)
-        var globalFrame = 0
-        activeScenes.forEachIndexed { idx, sc ->
-            val dur = (sceneAudios[idx]?.durationSec ?: 2.8f).coerceAtLeast(1.8f)
+        scenes.forEachIndexed { idx, sc ->
+            val dur = (sceneAudios[idx]?.durationSec ?: 4.0f).coerceAtLeast(2.2f)
             val frames = (dur * fps).toInt()
             for (f in 0 until frames) {
                 val canvas = surface.lockCanvas(null)
-                drawScene(canvas, paint, width.toFloat(), height.toFloat(), bgBitmap, char1Bitmap, char2Bitmap, sc, f)
+                val progress = f.toFloat() / frames.coerceAtLeast(1)
+                if (mode == "IMAGE_VIDEO") {
+                    drawImageVideoFrame(canvas, paint, width.toFloat(), height.toFloat(), bgBitmap, sc, f, progress)
+                } else {
+                    drawAvatarFrame(canvas, paint, width.toFloat(), height.toFloat(), bgBitmap, char1Bitmap, char2Bitmap, sc, f, progress)
+                }
                 surface.unlockCanvasAndPost(canvas)
                 drainVideo(false)
-                globalFrame++
             }
         }
         drainVideo(true)
@@ -204,12 +249,12 @@ object VideoExporter {
         if (muxerStarted) muxer.stop()
         muxer.release()
 
-        val fileName = "DesiAnimaker_${System.currentTimeMillis()}.mp4"
+        val fileName = "DesiAI_${mode}_${System.currentTimeMillis()}.mp4"
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val cv = ContentValues().apply {
                 put(MediaStore.Video.Media.DISPLAY_NAME, fileName)
                 put(MediaStore.Video.Media.MIME_TYPE, "video/mp4")
-                put(MediaStore.Video.Media.RELATIVE_PATH, Environment.DIRECTORY_MOVIES + "/DesiToonStudio")
+                put(MediaStore.Video.Media.RELATIVE_PATH, Environment.DIRECTORY_MOVIES + "/DesiAIHub")
             }
             val uri = context.contentResolver.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, cv)
             uri?.let {
@@ -218,13 +263,13 @@ object VideoExporter {
                 }
             }
             tempFile.delete()
-            return "Movies/DesiToonStudio/$fileName"
+            return "Movies/DesiAIHub/$fileName"
         }
         return tempFile.absolutePath
     }
 
     private fun synthesizeSceneWav(context: Context, tts: TextToSpeech?, text: String, pitch: Float, idx: Int): WavData? {
-        if (tts == null) return null
+        if (tts == null || text.isBlank()) return null
         return try {
             val outFile = File(context.cacheDir, "tts_$idx.wav")
             if (outFile.exists()) outFile.delete()
@@ -252,94 +297,118 @@ object VideoExporter {
             raf.readFully(pcm)
             raf.close()
             outFile.delete()
-            val durationSec = pcmSize.toFloat() / (sampleRate * channels * 2)
-            WavData(pcm, sampleRate, channels, durationSec)
-        } catch (e: Exception) {
-            null
+            WavData(pcm, sampleRate, channels, pcmSize.toFloat() / (sampleRate * channels * 2))
+        } catch (e: Exception) { null }
+    }
+
+    private fun drawImageVideoFrame(
+        canvas: Canvas, paint: Paint, w: Float, h: Float,
+        img: Bitmap?, sc: SceneItem, frame: Int, progress: Float
+    ) {
+        canvas.drawColor(Color.BLACK)
+        canvas.save()
+        when (sc.effect) {
+            "Zoom" -> {
+                val scale = 1.0f + progress * 0.22f
+                canvas.scale(scale, scale, w / 2f, h / 2f)
+            }
+            "Pan" -> {
+                canvas.scale(1.22f, 1.22f, w / 2f, h / 2f)
+                canvas.translate((progress - 0.5f) * w * 0.16f, 0f)
+            }
+            "Shake" -> {
+                canvas.scale(1.12f, 1.12f, w / 2f, h / 2f)
+                canvas.translate((sin(frame * 2.2) * 14f).toFloat(), (sin(frame * 2.9) * 10f).toFloat())
+            }
+        }
+        img?.let {
+            val imgRatio = it.width.toFloat() / it.height.toFloat()
+            val viewRatio = w / h
+            val rect = if (imgRatio > viewRatio) {
+                val scaledW = h * imgRatio
+                RectF((w - scaledW) / 2f, 0f, (w + scaledW) / 2f, h)
+            } else {
+                val scaledH = w / imgRatio
+                RectF(0f, (h - scaledH) / 2f, w, (h + scaledH) / 2f)
+            }
+            canvas.drawBitmap(it, null, rect, paint)
+        }
+        canvas.restore()
+
+        if (sc.dialogue.isNotBlank()) {
+            drawSubtitles(canvas, paint, w, h, sc.dialogue)
         }
     }
 
-    private fun drawScene(
+    private fun drawAvatarFrame(
         canvas: Canvas, paint: Paint, w: Float, h: Float,
-        bg: Bitmap?, c1: Bitmap?, c2: Bitmap?, scene: SceneItem, frame: Int
+        bg: Bitmap?, c1: Bitmap?, c2: Bitmap?, sc: SceneItem, frame: Int, progress: Float
     ) {
         canvas.save()
-        if (scene.effect == "Zoom") {
-            val scale = 1.0f + (frame * 0.002f).coerceAtMost(0.15f)
-            canvas.scale(scale, scale, w / 2f, h / 2f)
-        } else if (scene.effect == "Shake") {
-            val dx = (sin(frame * 2.5) * 14f).toFloat()
-            val dy = (sin(frame * 3.1) * 10f).toFloat()
-            canvas.translate(dx, dy)
+        when (sc.effect) {
+            "Zoom" -> {
+                val scale = 1.0f + progress * 0.15f
+                canvas.scale(scale, scale, w / 2f, h / 2f)
+            }
+            "Pan" -> {
+                canvas.scale(1.12f, 1.12f, w / 2f, h / 2f)
+                canvas.translate((progress - 0.5f) * w * 0.08f, 0f)
+            }
+            "Shake" -> {
+                canvas.translate((sin(frame * 2.4) * 14f).toFloat(), (sin(frame * 3.1) * 10f).toFloat())
+            }
         }
 
-        // Background
         if (bg != null) {
             canvas.drawBitmap(bg, null, RectF(0f, 0f, w, h), paint)
         } else {
-            canvas.drawColor(Color.parseColor("#111827"))
-            paint.color = Color.parseColor("#1F2937")
+            canvas.drawColor(Color.parseColor("#0F172A"))
+            paint.color = Color.parseColor("#1E293B")
             canvas.drawRect(0f, h * 0.72f, w, h, paint)
         }
 
         val bounce = abs(sin(frame * 0.35)).toFloat() * 18f
-        val charW = w * 0.38f
+        val charW = w * 0.40f
         val charH = h * 0.44f
         val baseY = h * 0.32f
 
-        // Character 1 (Left - Sheru)
-        val c1Bounce = if (scene.speaker == 0) bounce else 0f
-        paint.alpha = if (scene.speaker == 0) 255 else 190
-        drawChar(canvas, paint, c1, w * 0.08f, baseY - c1Bounce, charW, charH, "SHERU", Color.parseColor("#DC2626"))
+        paint.alpha = if (sc.speaker == 0) 255 else 185
+        drawChar(canvas, paint, c1, w * 0.06f, baseY - if (sc.speaker == 0) bounce else 0f, charW, charH, "SHERU", Color.parseColor("#DC2626"))
 
-        // Character 2 (Right - Golu)
-        val c2Bounce = if (scene.speaker == 1) bounce else 0f
-        paint.alpha = if (scene.speaker == 1) 255 else 190
-        drawChar(canvas, paint, c2, w * 0.54f, baseY - c2Bounce, charW, charH, "GOLU", Color.parseColor("#2563EB"))
+        paint.alpha = if (sc.speaker == 1) 255 else 185
+        drawChar(canvas, paint, c2, w * 0.54f, baseY - if (sc.speaker == 1) bounce else 0f, charW, charH, "GOLU", Color.parseColor("#2563EB"))
 
         paint.alpha = 255
         canvas.restore()
 
-        // Expression Badge
-        paint.color = Color.argb(180, 0, 0, 0)
-        canvas.drawRoundRect(w * 0.04f, h * 0.04f, w * 0.38f, h * 0.10f, 16f, 16f, paint)
-        paint.color = Color.WHITE
-        paint.textSize = w * 0.035f
-        paint.textAlign = Paint.Align.LEFT
-        canvas.drawText("${if (scene.speaker == 0) "Sheru" else "Golu"} • ${scene.expression}", w * 0.07f, h * 0.08f, paint)
-
-        // Subtitles Box
-        paint.color = Color.argb(200, 0, 0, 0)
-        canvas.drawRoundRect(w * 0.05f, h * 0.79f, w * 0.95f, h * 0.94f, 22f, 22f, paint)
-        paint.color = Color.parseColor("#FACC15")
-        paint.textSize = w * 0.042f
-        paint.textAlign = Paint.Align.CENTER
-        paint.typeface = Typeface.DEFAULT_BOLD
-
-        val words = scene.dialogue.split(" ")
-        val line1 = words.take(6).joinToString(" ")
-        val line2 = words.drop(6).take(6).joinToString(" ")
-        canvas.drawText(line1, w / 2f, h * 0.855f, paint)
-        if (line2.isNotEmpty()) {
-            canvas.drawText(line2, w / 2f, h * 0.91f, paint)
-        }
+        drawSubtitles(canvas, paint, w, h, sc.dialogue)
     }
 
-    private fun drawChar(
-        canvas: Canvas, paint: Paint, bmp: Bitmap?,
-        x: Float, y: Float, w: Float, h: Float, label: String, fallbackColor: Int
-    ) {
+    private fun drawChar(canvas: Canvas, paint: Paint, bmp: Bitmap?, x: Float, y: Float, w: Float, h: Float, label: String, color: Int) {
         if (bmp != null) {
             canvas.drawBitmap(bmp, null, RectF(x, y, x + w, y + h), paint)
         } else {
-            paint.color = fallbackColor
+            paint.color = color
             canvas.drawRoundRect(x + w * 0.1f, y + h * 0.25f, x + w * 0.9f, y + h, 36f, 36f, paint)
             paint.color = Color.parseColor("#F1C27D")
-            canvas.drawCircle(x + w / 2f, y + h * 0.22f, w * 0.26f, paint)
+            canvas.drawCircle(x + w / 2f, y + h * 0.22f, w * 0.25f, paint)
             paint.color = Color.WHITE
             paint.textSize = w * 0.15f
             paint.textAlign = Paint.Align.CENTER
             canvas.drawText(label, x + w / 2f, y + h * 0.65f, paint)
         }
+    }
+
+    private fun drawSubtitles(canvas: Canvas, paint: Paint, w: Float, h: Float, text: String) {
+        paint.color = Color.argb(200, 0, 0, 0)
+        canvas.drawRoundRect(w * 0.05f, h * 0.80f, w * 0.95f, h * 0.94f, 22f, 22f, paint)
+        paint.color = Color.parseColor("#10E88A")
+        paint.textSize = w * 0.042f
+        paint.textAlign = Paint.Align.CENTER
+        paint.typeface = Typeface.DEFAULT_BOLD
+        val words = text.trim().split(" ")
+        canvas.drawText(words.take(6).joinToString(" "), w / 2f, h * 0.86f, paint)
+        val line2 = words.drop(6).take(6).joinToString(" ")
+        if (line2.isNotEmpty()) canvas.drawText(line2, w / 2f, h * 0.915f, paint)
     }
 }
